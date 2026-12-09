@@ -1,0 +1,4 @@
+mcp>=1.26,<2
+beautifulsoup4>=4.13,<5
+httpx>=0.28,<1
+PyYAML>=6,<7
