@@ -1,6 +1,8 @@
 """Локальный MCP-сервер для личного кабинета СамГТУ."""
 
 import logging
+import os
+from hmac import compare_digest
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta
@@ -8,6 +10,9 @@ from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
@@ -46,6 +51,21 @@ async def lifespan(_server: FastMCP) -> AsyncIterator[AccountSession]:
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+class PublicBearerMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        if not request.url.path.endswith("/mcp"):
+            return await call_next(request)
+        token = os.environ.get("MCP_ACCESS_TOKEN")
+        authorization = request.headers.get("authorization", "").encode("utf-8")
+        if not token or not compare_digest(authorization, f"Bearer {token}".encode("utf-8")):
+            return JSONResponse(
+                {"error": "unauthorized", "message": "A valid Bearer token is required."},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return await call_next(request)
+
+
 class SamgtuMCP(FastMCP):
     async def call_tool(self, name: str, arguments: dict[str, Any]):
         try:
@@ -59,7 +79,31 @@ class SamgtuMCP(FastMCP):
             raise
 
 
-mcp = SamgtuMCP("СамГТУ · Личный кабинет", lifespan=lifespan)
+class PublicSamgtuMCP(SamgtuMCP):
+    def streamable_http_app(self):
+        app = super().streamable_http_app()
+        app.add_middleware(PublicBearerMiddleware)
+        return app
+
+
+public_domain = os.environ.get("MCP_PUBLIC_DOMAIN")
+
+mcp_class = PublicSamgtuMCP if os.environ.get("MCP_AUTH_MODE") == "bearer" else SamgtuMCP
+mcp = mcp_class(
+    "СамГТУ · Личный кабинет",
+    host=os.environ.get("MCP_HOST", "127.0.0.1"),
+    port=int(os.environ.get("MCP_PORT", "8000")),
+    streamable_http_path="/mcp",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]", "[::1]:*"]
+        + ([public_domain, f"{public_domain}:*"] if public_domain else []),
+        allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+        + ([f"https://{public_domain}", f"https://{public_domain}:*"] if public_domain else []),
+    ),
+    session_idle_timeout=1800,
+    lifespan=lifespan,
+)
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 
 
@@ -301,4 +345,7 @@ def get_study_plan(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    transport = os.environ.get("MCP_TRANSPORT", "stdio")
+    if transport not in {"stdio", "streamable-http"}:
+        raise SystemExit("MCP_TRANSPORT: допустимы stdio и streamable-http")
+    mcp.run(transport=transport)

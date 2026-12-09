@@ -1,0 +1,16 @@
+{
+	default_sni {$MCP_PUBLIC_DOMAIN}
+}
+
+https://{$MCP_PUBLIC_DOMAIN} {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+	reverse_proxy samgtu-mcp:8000 {
+		flush_interval -1
+	}
+}
